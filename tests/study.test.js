@@ -119,4 +119,39 @@ describe("studies", function () {
         expect(csv.headers["content-type"]).toMatch(/text\/csv/);
         expect(csv.text.split("\n")[1]).toMatch(/^Asha Rao,.*,completed,.*,5\.00$/);
     });
+
+    test("list supports opt-in search and pagination while keeping default response intact", async function () {
+        var me = await h.makeResearcher();
+        var s1 = await h.makeLiveStudy(me, { title: "Checkout [v1]" });
+        var s2 = await h.makeLiveStudy(me, { title: "Onboarding flow" });
+        var s3 = await h.makeLiveStudy(me, { title: "Checkout (round 2)" });
+        // Ensure distinct createdAt ordering
+        await h.models.Study.updateOne({ _id: s1._id }, { createdAt: new Date(1000) });
+        await h.models.Study.updateOne({ _id: s2._id }, { createdAt: new Date(2000) });
+        await h.models.Study.updateOne({ _id: s3._id }, { createdAt: new Date(3000) });
+
+        var defaultRes = await h.as(app, me).get("/api/studies");
+        expect(Array.isArray(defaultRes.body.data)).toBe(true);
+        expect(defaultRes.body.data.map(function (x) { return x.title; })).toEqual([
+            "Checkout (round 2)",
+            "Onboarding flow",
+            "Checkout [v1]"
+        ]);
+
+        var page1 = (await h.as(app, me).get("/api/studies?page=1&limit=2")).body.data;
+        expect(page1.total).toBe(3);
+        expect(page1.totalPages).toBe(2);
+        expect(page1.studies.map(function (x) { return x.title; })).toEqual(["Checkout (round 2)", "Onboarding flow"]);
+
+        var page2 = (await h.as(app, me).get("/api/studies?page=2&limit=2")).body.data;
+        expect(page2.studies.map(function (x) { return x.title; })).toEqual(["Checkout [v1]"]);
+
+        // Regex special characters in search query are escaped safely
+        var searchRes = (await h.as(app, me).get("/api/studies?page=1&limit=10&q=" + encodeURIComponent("[v1]"))).body.data;
+        expect(searchRes.total).toBe(1);
+        expect(searchRes.studies[0].title).toBe("Checkout [v1]");
+
+        expect((await h.as(app, me).get("/api/studies?page=0")).body.error).toBe("invalidpage");
+        expect((await h.as(app, me).get("/api/studies?limit=500")).body.error).toBe("invalidlimit");
+    });
 });

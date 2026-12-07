@@ -3,23 +3,74 @@ import { api } from "./api.js";
 import StudyList from "./StudyList.jsx";
 import ResponseTable from "./ResponseTable.jsx";
 
+const PAGE_SIZE = 25;
+
 export default function App() {
     const [me, setMe] = useState(null);
-    const [studies, setStudies] = useState(null);
-    const [selectedId, setSelectedId] = useState(null);
+    const [listData, setListData] = useState(null);
+    const [loadingList, setLoadingList] = useState(true);
+    const [searchInput, setSearchInput] = useState("");
+    const [debouncedQuery, setDebouncedQuery] = useState("");
+    const [page, setPage] = useState(1);
+    const [selectedStudy, setSelectedStudy] = useState(null);
     const [error, setError] = useState("");
 
     useEffect(() => {
-        api.me().then(setMe).catch((e) => setError(e.message));
-        api.studies().then(setStudies).catch((e) => setError(e.message));
-        // Keep the completes and spend in the list current.
-        const timer = setInterval(() => {
-            api.studies().then(setStudies).catch(() => {});
-        }, 30000);
-        return () => clearInterval(timer);
+        const t = setTimeout(() => {
+            setDebouncedQuery(searchInput);
+        }, 200);
+        return () => clearTimeout(t);
+    }, [searchInput]);
+
+    useEffect(() => {
+        const ac = new AbortController();
+        api.me(ac.signal).then(setMe).catch((e) => {
+            if (e.name !== "AbortError") setError(e.message);
+        });
+        return () => ac.abort();
     }, []);
 
-    const selected = studies && studies.find((s) => s._id === selectedId);
+    useEffect(() => {
+        let cancelled = false;
+        let activeController = null;
+
+        function fetchStudies(showLoading) {
+            if (activeController) activeController.abort();
+            const ac = new AbortController();
+            activeController = ac;
+            if (showLoading) setLoadingList(true);
+            api.studies({ q: debouncedQuery, page, limit: PAGE_SIZE, signal: ac.signal })
+                .then((data) => {
+                    if (cancelled) return;
+                    setListData(data);
+                    setLoadingList(false);
+                    setError("");
+                    setSelectedStudy((prev) => {
+                        if (!prev) return null;
+                        const match = data.studies.find((s) => s._id === prev._id);
+                        return match || prev;
+                    });
+                })
+                .catch((e) => {
+                    if (cancelled || e.name === "AbortError") return;
+                    setLoadingList(false);
+                    setError(e.message);
+                });
+        }
+
+        fetchStudies(true);
+        const timer = setInterval(() => fetchStudies(false), 30000);
+        return () => {
+            cancelled = true;
+            if (activeController) activeController.abort();
+            clearInterval(timer);
+        };
+    }, [debouncedQuery, page]);
+
+    function handleSearchChange(val) {
+        setSearchInput(val);
+        setPage(1);
+    }
 
     return (
         <div className="app">
@@ -33,8 +84,25 @@ export default function App() {
             </header>
             {error && <p className="error">Something went wrong: {error}</p>}
             <main>
-                <StudyList studies={studies} selectedId={selectedId} onSelect={setSelectedId} />
-                <section className="detail">{selected ? <ResponseTable study={selected} /> : <p className="muted">Pick a study to see its responses.</p>}</section>
+                <StudyList
+                    studies={listData ? listData.studies : null}
+                    total={listData ? listData.total : 0}
+                    page={listData ? listData.page : page}
+                    totalPages={listData ? listData.totalPages : 1}
+                    search={searchInput}
+                    onSearchChange={handleSearchChange}
+                    onPageChange={setPage}
+                    selectedId={selectedStudy ? selectedStudy._id : null}
+                    onSelect={setSelectedStudy}
+                    loading={loadingList}
+                />
+                <section className="detail">
+                    {selectedStudy ? (
+                        <ResponseTable study={selectedStudy} />
+                    ) : (
+                        <p className="muted">Pick a study to see its responses.</p>
+                    )}
+                </section>
             </main>
         </div>
     );

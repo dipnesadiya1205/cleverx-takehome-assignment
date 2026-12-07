@@ -44,6 +44,10 @@ function cleanString(v, max) {
     return s.length > max ? s.slice(0, max) : s;
 }
 
+function escapeRegex(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function cleanCountries(v) {
     if (!Array.isArray(v)) return [];
     var out = [];
@@ -148,34 +152,133 @@ module.exports = function (app) {
         "/api/studies",
         auth.researcher,
         handler(async function (req) {
-            var studies = await Study.find({ owner: req.researcher._id }).sort({ createdAt: -1 });
-            var rows = [];
-            for (var i = 0; i < studies.length; i++) {
-                var s = studies[i];
-                var completes = await Response.countDocuments({ study: s._id, status: "completed" });
-                var responses = await Response.find({ study: s._id }).populate("participant");
-                var spendCents = 0;
-                var countries = {};
-                for (var j = 0; j < responses.length; j++) {
-                    var r = responses[j];
-                    if (r.status !== "completed") continue;
-                    spendCents += r.chargeCents || 0;
-                    var c = (r.participant && r.participant.country) || "??";
-                    countries[c] = (countries[c] || 0) + 1;
-                }
-                rows.push({
-                    _id: String(s._id),
+            if (req.query.q !== undefined && typeof req.query.q !== "string") throw fail("invalidquery");
+            var q = typeof req.query.q === "string" ? cleanString(req.query.q, 200) : "";
+
+            var hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+            var page = 1;
+            var limit = 25;
+            if (req.query.page !== undefined) {
+                page = toInt(req.query.page);
+                if (isNaN(page) || page < 1) throw fail("invalidpage");
+            }
+            if (req.query.limit !== undefined) {
+                limit = toInt(req.query.limit);
+                if (isNaN(limit) || limit < 1 || limit > 200) throw fail("invalidlimit");
+            }
+
+            var filter = { owner: req.researcher._id };
+            if (q) {
+                filter.title = { $regex: escapeRegex(q), $options: "i" };
+            }
+
+            var studyQuery = Study.find(filter)
+                .sort({ createdAt: -1 })
+                .select("title status closedBy quota incentiveCents createdAt")
+                .lean();
+
+            var studies;
+            var total = null;
+            if (hasPagination) {
+                var results = await Promise.all([
+                    Study.countDocuments(filter),
+                    studyQuery.skip((page - 1) * limit).limit(limit)
+                ]);
+                total = results[0];
+                studies = results[1];
+            } else {
+                studies = await studyQuery;
+            }
+
+            var studyIds = studies.map(function (s) { return s._id; });
+            var invitedMap = {};
+            var completedMap = {};
+            var spendMap = {};
+            var countriesMap = {};
+
+            if (studyIds.length > 0) {
+                var aggResults = await Promise.all([
+                    Response.aggregate([
+                        { $match: { study: { $in: studyIds } } },
+                        {
+                            $group: {
+                                _id: { study: "$study", status: "$status" },
+                                count: { $sum: 1 },
+                                spendCents: { $sum: { $ifNull: ["$chargeCents", 0] } }
+                            }
+                        }
+                    ]),
+                    Response.aggregate([
+                        { $match: { study: { $in: studyIds }, status: "completed" } },
+                        {
+                            $lookup: {
+                                from: "participants",
+                                localField: "participant",
+                                foreignField: "_id",
+                                pipeline: [{ $project: { country: 1 } }],
+                                as: "p"
+                            }
+                        },
+                        {
+                            $addFields: {
+                                countryRaw: { $ifNull: [{ $first: "$p.country" }, ""] }
+                            }
+                        },
+                        {
+                            $group: {
+                                _id: {
+                                    study: "$study",
+                                    country: {
+                                        $cond: [{ $eq: ["$countryRaw", ""] }, "??", "$countryRaw"]
+                                    }
+                                },
+                                count: { $sum: 1 }
+                            }
+                        }
+                    ])
+                ]);
+
+                aggResults[0].forEach(function (g) {
+                    var sid = String(g._id.study);
+                    invitedMap[sid] = (invitedMap[sid] || 0) + g.count;
+                    if (g._id.status === "completed") {
+                        completedMap[sid] = (completedMap[sid] || 0) + g.count;
+                        spendMap[sid] = (spendMap[sid] || 0) + g.spendCents;
+                    }
+                });
+
+                aggResults[1].forEach(function (g) {
+                    var sid = String(g._id.study);
+                    if (!countriesMap[sid]) countriesMap[sid] = {};
+                    countriesMap[sid][g._id.country] = g.count;
+                });
+            }
+
+            var rows = studies.map(function (s) {
+                var sid = String(s._id);
+                return {
+                    _id: sid,
                     title: s.title,
                     status: s.status,
                     closedBy: s.closedBy,
                     quota: s.quota,
                     incentiveCents: s.incentiveCents,
-                    invited: responses.length,
-                    completes: completes,
-                    spendCents: spendCents,
-                    countries: countries,
+                    invited: invitedMap[sid] || 0,
+                    completes: completedMap[sid] || 0,
+                    spendCents: spendMap[sid] || 0,
+                    countries: countriesMap[sid] || {},
                     createdAt: s.createdAt
-                });
+                };
+            });
+
+            if (hasPagination) {
+                return {
+                    studies: rows,
+                    total: total,
+                    page: page,
+                    limit: limit,
+                    totalPages: Math.max(1, Math.ceil(total / limit))
+                };
             }
             return rows;
         })

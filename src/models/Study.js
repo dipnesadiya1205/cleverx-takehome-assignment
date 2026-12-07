@@ -26,4 +26,6 @@ var StudySchema = new mongoose.Schema(
     { timestamps: true }
 );
 
+StudySchema.index({ owner: 1, createdAt: -1 });
+
 module.exports = mongoose.model("Study", StudySchema);
