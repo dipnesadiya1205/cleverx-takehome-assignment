@@ -20,7 +20,7 @@ var Response = models.Response;
 var Participant = models.Participant;
 var Researcher = models.Researcher;
 
-var RESPONSE_STATUSES = ["invited", "started", "completed", "screened_out"];
+var RESPONSE_STATUSES = ["invited", "started", "completed", "rejected", "screened_out"];
 var MAX_INVITES_PER_CALL = 500;
 var MAX_RESPONSES_PER_PAGE = 500;
 
@@ -440,6 +440,8 @@ module.exports = function (app) {
                         invitedAt: r.invitedAt || null,
                         startedAt: r.startedAt || null,
                         completedAt: r.completedAt || null,
+                        rejectedAt: r.rejectedAt || null,
+                        rejectionReason: r.rejectionReason || null,
                         payoutCents: r.payoutCents,
                         participant: {
                             _id: p._id ? String(p._id) : null,
@@ -449,6 +451,28 @@ module.exports = function (app) {
                         }
                     };
                 })
+            };
+        })
+    );
+
+    app.post(
+        "/api/studies/:id/responses/:responseId/reject",
+        auth.researcher,
+        handler(async function (req) {
+            var study = await loadOwnStudy(req);
+            if (!isId(req.params.responseId)) throw fail("notfound", 404);
+            var body = req.body || {};
+            var reason = typeof body.reason === "string" ? body.reason.trim() : "";
+            if (reason.length < 1 || reason.length > 500) throw fail("invalidreason");
+
+            var rejected = await processes.rejectResponse(study._id, req.params.responseId, reason);
+            return {
+                response: {
+                    _id: String(rejected._id),
+                    status: rejected.status,
+                    rejectionReason: rejected.rejectionReason,
+                    rejectedAt: rejected.rejectedAt
+                }
             };
         })
     );
@@ -472,7 +496,7 @@ module.exports = function (app) {
                         csvCell(r.status),
                         csvCell(r.invitedAt ? r.invitedAt.toISOString() : ""),
                         csvCell(r.completedAt ? r.completedAt.toISOString() : ""),
-                        csvCell((r.payoutCents / 100).toFixed(2))
+                        csvCell(((r.status === "completed" ? r.payoutCents : 0) / 100).toFixed(2))
                     ].join(",")
                 );
             }
@@ -505,6 +529,8 @@ module.exports = function (app) {
             if (!response) {
                 response = await Response.findOne({ study: b.studyId, participant: b.participantId });
                 if (!response) return { accepted: false, reason: "notinvited" };
+                if (response.status === "rejected") return { accepted: false, reason: "rejected" };
+                if (response.status === "screened_out") return { accepted: false, reason: "screenedout" };
             }
             return { accepted: true, responseId: String(response._id) };
         })
@@ -530,6 +556,7 @@ module.exports = function (app) {
                 return { accepted: true, duplicate: true, responseId: String(response._id) };
             }
             if (response.status === "screened_out") return { accepted: false, reason: "screenedout" };
+            if (response.status === "rejected") return { accepted: false, reason: "rejected" };
 
             var participant = await Participant.findById(response.participant);
             var verdict = await fraud.check(participant);

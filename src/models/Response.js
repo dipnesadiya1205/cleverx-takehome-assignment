@@ -9,12 +9,14 @@ var ResponseSchema = new mongoose.Schema(
         participant: { type: mongoose.Schema.Types.ObjectId, ref: "Participant", required: true },
         status: {
             type: String,
-            enum: ["invited", "started", "completed", "screened_out"],
+            enum: ["invited", "started", "completed", "rejected", "screened_out"],
             default: "invited"
         },
         invitedAt: Date,
         startedAt: Date,
         completedAt: Date,
+        rejectedAt: Date,
+        rejectionReason: String,
         // Set when the response completes.
         payoutCents: { type: Number, default: 0 },
         chargeCents: { type: Number, default: 0 },
@@ -24,5 +26,6 @@ var ResponseSchema = new mongoose.Schema(
 );
 
 ResponseSchema.index({ study: 1, participant: 1 }, { unique: true });
+ResponseSchema.index({ study: 1, status: 1, updatedAt: -1 });
 
 module.exports = mongoose.model("Response", ResponseSchema);

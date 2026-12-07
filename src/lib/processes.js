@@ -7,6 +7,7 @@ var models = require("../models");
 var pricing = require("./pricing");
 var mailer = require("./mailer");
 var logger = require("./logger");
+var fail = require("./handler").fail;
 
 var Study = models.Study;
 var Response = models.Response;
@@ -182,6 +183,95 @@ async function completeResponse(study, response, eventId) {
     return result;
 }
 
+// Rejects a completed response, reverses the participant payout and researcher
+// charge in full, updates completedCount, and reopens quota-closed studies.
+async function rejectResponse(studyId, responseId, reason) {
+    var session = await mongoose.startSession();
+    var rejected = null;
+    try {
+        await session.withTransaction(async function () {
+            var now = new Date();
+            var study = await Study.findById(studyId).session(session);
+            if (!study) throw fail("notfound", 404);
+
+            var response = await Response.findOne({ _id: responseId, study: study._id }).session(session);
+            if (!response) throw fail("notfound", 404);
+            if (response.status === "rejected") throw fail("alreadyrejected");
+            if (response.status !== "completed") throw fail("notcompleted");
+
+            var claimed = await Response.findOneAndUpdate(
+                { _id: response._id, study: study._id, status: "completed" },
+                { $set: { status: "rejected", rejectionReason: reason, rejectedAt: now } },
+                { new: true, session: session }
+            );
+            if (!claimed) throw fail("alreadyrejected");
+
+            var payout = claimed.payoutCents || 0;
+            var charge = claimed.chargeCents || 0;
+
+            if (payout > 0) {
+                var participant = await Participant.findOneAndUpdate(
+                    { _id: claimed.participant },
+                    { $inc: { walletCents: -payout } },
+                    { new: true, session: session }
+                );
+                if (participant) {
+                    await LedgerEntry.create(
+                        [{
+                            participant: participant._id,
+                            kind: "payout_reversal",
+                            amountCents: -payout,
+                            study: study._id,
+                            response: claimed._id,
+                            note: "Rejected: " + study.title
+                        }],
+                        { session: session }
+                    );
+                }
+            }
+
+            if (charge > 0) {
+                var researcher = await Researcher.findOneAndUpdate(
+                    { _id: study.owner },
+                    { $inc: { balanceCents: charge } },
+                    { new: true, session: session }
+                );
+                if (researcher) {
+                    await LedgerEntry.create(
+                        [{
+                            researcher: researcher._id,
+                            kind: "charge_refund",
+                            amountCents: charge,
+                            study: study._id,
+                            response: claimed._id,
+                            note: "Refunded rejected response: " + study.title
+                        }],
+                        { session: session }
+                    );
+                }
+            }
+
+            var actualCompleted = await Response.countDocuments({ study: study._id, status: "completed" }).session(session);
+            var studyUpdate = { completedCount: actualCompleted };
+            if (study.status === "closed" && study.closedBy === "quota" && actualCompleted < study.quota) {
+                if (study.closesAt && study.closesAt <= now) {
+                    studyUpdate.closedBy = "expiry";
+                } else {
+                    studyUpdate.status = "live";
+                    studyUpdate.closedBy = null;
+                    studyUpdate.closedAt = null;
+                }
+            }
+            await Study.updateOne({ _id: study._id }, { $set: studyUpdate }, { session: session });
+
+            rejected = claimed;
+        });
+    } finally {
+        await session.endSession();
+    }
+    return rejected;
+}
+
 // ---------------------------------------------------------------------------
 // cron
 // ---------------------------------------------------------------------------
@@ -239,6 +329,7 @@ module.exports = {
     payParticipant: payParticipant,
     chargeResearcher: chargeResearcher,
     completeResponse: completeResponse,
+    rejectResponse: rejectResponse,
     closeExpiredStudies: closeExpiredStudies,
     sendReminders: sendReminders,
     startCrons: startCrons
