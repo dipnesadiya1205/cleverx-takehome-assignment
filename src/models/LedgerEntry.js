@@ -18,4 +18,15 @@ var LedgerEntrySchema = new mongoose.Schema(
     { timestamps: true }
 );
 
+LedgerEntrySchema.index(
+    { response: 1, kind: 1 },
+    {
+        unique: true,
+        partialFilterExpression: {
+            response: { $type: "objectId" },
+            kind: { $in: ["payout", "charge"] }
+        }
+    }
+);
+
 module.exports = mongoose.model("LedgerEntry", LedgerEntrySchema);

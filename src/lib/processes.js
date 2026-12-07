@@ -2,6 +2,7 @@
 
 // Shared business logic. Called from routes and from the cron in server.js.
 
+var mongoose = require("mongoose");
 var models = require("../models");
 var pricing = require("./pricing");
 var mailer = require("./mailer");
@@ -17,42 +18,60 @@ var LedgerEntry = models.LedgerEntry;
 // money
 // ---------------------------------------------------------------------------
 
-async function payParticipant(participantId, amountCents, response, study) {
-    var participant = await Participant.findById(participantId);
+async function payParticipant(participantId, amountCents, response, study, session) {
+    var opts = { new: true };
+    if (session) opts.session = session;
+    var participant = await Participant.findOneAndUpdate(
+        { _id: participantId },
+        { $inc: { walletCents: amountCents } },
+        opts
+    );
     if (!participant) {
         logger.warn("payParticipant: participant missing " + participantId);
         return null;
     }
-    participant.walletCents = participant.walletCents + amountCents;
-    await participant.save();
-    await LedgerEntry.create({
+    var entry = {
         participant: participant._id,
         kind: "payout",
         amountCents: amountCents,
         study: study._id,
         response: response._id,
         note: "Completed: " + study.title
-    });
+    };
+    if (session) {
+        await LedgerEntry.create([entry], { session: session });
+    } else {
+        await LedgerEntry.create(entry);
+    }
     logger.info("payout " + amountCents + " to " + participant.email + " wallet=" + participant.walletCents);
     return participant;
 }
 
-async function chargeResearcher(researcherId, amountCents, response, study) {
-    var researcher = await Researcher.findById(researcherId);
+async function chargeResearcher(researcherId, amountCents, response, study, session) {
+    var opts = { new: true };
+    if (session) opts.session = session;
+    var researcher = await Researcher.findOneAndUpdate(
+        { _id: researcherId },
+        { $inc: { balanceCents: -amountCents } },
+        opts
+    );
     if (!researcher) {
         logger.warn("chargeResearcher: researcher missing " + researcherId);
         return null;
     }
-    researcher.balanceCents = researcher.balanceCents - amountCents;
-    await researcher.save();
-    await LedgerEntry.create({
+    var entry = {
         researcher: researcher._id,
         kind: "charge",
         amountCents: -amountCents,
         study: study._id,
         response: response._id,
         note: "Completed response: " + study.title
-    });
+    };
+    if (session) {
+        await LedgerEntry.create([entry], { session: session });
+    } else {
+        await LedgerEntry.create(entry);
+    }
     return researcher;
 }
 
@@ -61,36 +80,106 @@ async function chargeResearcher(researcherId, amountCents, response, study) {
 // ---------------------------------------------------------------------------
 
 // Marks the response completed, counts it against the quota, pays the
-// participant and charges the researcher. The caller has already checked that
-// the study is live and has room.
+// participant and charges the researcher inside a single transaction.
 async function completeResponse(study, response, eventId) {
-    var payout = study.incentiveCents;
-    var charge = pricing.chargeFor(study.incentiveCents);
+    var session = await mongoose.startSession();
+    var result = null;
+    try {
+        await session.withTransaction(async function () {
+            var now = new Date();
+            var freshStudy = await Study.findById(study._id).session(session);
+            if (!freshStudy || freshStudy.status !== "live") {
+                result = { accepted: false, reason: "studynotlive" };
+                return;
+            }
 
-    response.status = "completed";
-    response.completedAt = new Date();
-    response.payoutCents = payout;
-    response.chargeCents = charge;
-    response.lastEventId = eventId || response.lastEventId;
-    await response.save();
+            var freshResponse = await Response.findById(response._id).session(session);
+            if (!freshResponse) {
+                result = { accepted: false, reason: "notinvited" };
+                return;
+            }
+            if (freshResponse.status === "completed") {
+                result = { accepted: true, duplicate: true, responseId: String(freshResponse._id) };
+                return;
+            }
+            if (freshResponse.status === "screened_out") {
+                result = { accepted: false, reason: "screenedout" };
+                return;
+            }
+            if (freshResponse.status === "rejected") {
+                result = { accepted: false, reason: "rejected" };
+                return;
+            }
 
-    study.completedCount = study.completedCount + 1;
-    if (study.completedCount >= study.quota) {
-        study.status = "closed";
-        study.closedBy = "quota";
-        study.closedAt = new Date();
+            if (freshStudy.completedCount >= freshStudy.quota) {
+                result = { accepted: false, reason: "quotafull" };
+                return;
+            }
+
+            var payout = freshStudy.incentiveCents;
+            var charge = pricing.chargeFor(freshStudy.incentiveCents);
+
+            var claimed = await Response.findOneAndUpdate(
+                { _id: freshResponse._id, status: { $in: ["invited", "started"] } },
+                {
+                    $set: {
+                        status: "completed",
+                        completedAt: now,
+                        payoutCents: payout,
+                        chargeCents: charge,
+                        lastEventId: eventId || freshResponse.lastEventId
+                    }
+                },
+                { new: true, session: session }
+            );
+            if (!claimed) {
+                result = { accepted: false, reason: "notinvited" };
+                return;
+            }
+
+            var updatedStudy = await Study.findOneAndUpdate(
+                {
+                    _id: freshStudy._id,
+                    status: "live",
+                    $expr: { $lt: ["$completedCount", "$quota"] }
+                },
+                { $inc: { completedCount: 1 } },
+                { new: true, session: session }
+            );
+            if (!updatedStudy) {
+                var abortErr = new Error("quota_or_status_changed");
+                abortErr.isAbort = true;
+                abortErr.reason = freshStudy.status !== "live" ? "studynotlive" : "quotafull";
+                throw abortErr;
+            }
+
+            if (updatedStudy.completedCount >= updatedStudy.quota) {
+                updatedStudy = await Study.findOneAndUpdate(
+                    { _id: updatedStudy._id, status: "live" },
+                    { $set: { status: "closed", closedBy: "quota", closedAt: now } },
+                    { new: true, session: session }
+                ) || updatedStudy;
+            }
+
+            await payParticipant(claimed.participant, payout, claimed, updatedStudy, session);
+            await chargeResearcher(updatedStudy.owner, charge, claimed, updatedStudy, session);
+
+            result = {
+                accepted: true,
+                responseId: String(claimed._id),
+                payoutCents: payout,
+                studyStatus: updatedStudy.status
+            };
+        });
+    } catch (e) {
+        if (e && e.isAbort) {
+            return { accepted: false, reason: e.reason };
+        }
+        throw e;
+    } finally {
+        await session.endSession();
     }
-    await study.save();
-
-    await payParticipant(response.participant, payout, response, study);
-    await chargeResearcher(study.owner, charge, response, study);
-
-    return {
-        accepted: true,
-        responseId: String(response._id),
-        payoutCents: payout,
-        studyStatus: study.status
-    };
+    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -100,16 +189,14 @@ async function completeResponse(study, response, eventId) {
 // Closes live studies whose closesAt has passed.
 async function closeExpiredStudies(now) {
     now = now || new Date();
-    var expired = await Study.find({ status: { $in: ["live", "paused"] }, closesAt: { $lte: now } });
-    for (var i = 0; i < expired.length; i++) {
-        var s = expired[i];
-        s.status = "closed";
-        s.closedBy = "expiry";
-        s.closedAt = now;
-        await s.save();
-        logger.info("closed expired study " + s._id);
+    var res = await Study.updateMany(
+        { status: { $in: ["live", "paused"] }, closesAt: { $lte: now } },
+        { $set: { status: "closed", closedBy: "expiry", closedAt: now } }
+    );
+    if (res.modifiedCount > 0) {
+        logger.info("closed expired studies count=" + res.modifiedCount);
     }
-    return expired.length;
+    return res.modifiedCount;
 }
 
 // Nudges people who were invited more than 3 days ago and never started.

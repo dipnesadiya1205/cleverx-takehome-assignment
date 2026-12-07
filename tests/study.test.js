@@ -38,6 +38,8 @@ describe("studies", function () {
         expect((await h.as(app, me).get("/api/studies/" + theirs._id)).status).toBe(404);
         expect((await h.as(app, me).put("/api/studies/" + theirs._id, { title: "mine now" })).status).toBe(404);
         expect((await h.as(app, me).post("/api/studies/" + theirs._id + "/close")).status).toBe(404);
+        expect((await h.as(app, me).get("/api/studies/" + theirs._id + "/responses")).status).toBe(404);
+        expect((await h.as(app, me).get("/api/studies/" + theirs._id + "/export.csv")).status).toBe(404);
     });
 
     test("launch needs a survey link and enough balance", async function () {

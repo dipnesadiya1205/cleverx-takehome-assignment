@@ -88,4 +88,86 @@ describe("survey-complete hook", function () {
         await h.invite(study, p);
         expect((await h.complete(app, study, p)).body.data).toEqual({ accepted: false, reason: "studynotlive" });
     });
+
+    test("concurrent duplicate completions pay and charge only once", async function () {
+        var owner = await h.makeResearcher({ balanceCents: 100000 });
+        var study = await h.makeLiveStudy(owner, { quota: 5, incentiveCents: 1500 });
+        var p = await h.makeParticipant();
+        await h.invite(study, p);
+
+        var calls = [];
+        for (var i = 0; i < 10; i++) {
+            calls.push(h.complete(app, study, p, "evt-dup"));
+        }
+        var results = await Promise.all(calls);
+        var freshCount = results.filter(function (r) { return r.body.ok && r.body.data.accepted && !r.body.data.duplicate; }).length;
+        expect(freshCount).toBe(1);
+
+        var afterStudy = await h.models.Study.findById(study._id);
+        expect(afterStudy.completedCount).toBe(1);
+        expect((await h.models.Participant.findById(p._id)).walletCents).toBe(1500);
+        expect((await h.models.Researcher.findById(owner._id)).balanceCents).toBe(100000 - 1680);
+        expect(await h.models.LedgerEntry.countDocuments({ response: { $ne: null }, kind: "payout" })).toBe(1);
+        expect(await h.models.LedgerEntry.countDocuments({ response: { $ne: null }, kind: "charge" })).toBe(1);
+    });
+
+    test("concurrent completions with retries never exceed quota or lose balance updates", async function () {
+        var initialBalance = 1000000;
+        var owner = await h.makeResearcher({ balanceCents: initialBalance });
+        var study = await h.makeLiveStudy(owner, { quota: 15, incentiveCents: 1000 });
+        var people = [];
+        for (var i = 0; i < 30; i++) {
+            var p = await h.makeParticipant();
+            await h.invite(study, p);
+            people.push(p);
+        }
+
+        var calls = [];
+        people.forEach(function (person, idx) {
+            calls.push(h.complete(app, study, person, "evt-" + idx));
+            calls.push(h.complete(app, study, person, "evt-" + idx));
+        });
+        var responses = await Promise.all(calls);
+        responses.forEach(function (r) {
+            expect(r.status).toBe(200);
+            expect(r.body.ok).toBe(true);
+        });
+
+        var afterStudy = await h.models.Study.findById(study._id);
+        expect(afterStudy.completedCount).toBe(15);
+        expect(afterStudy.status).toBe("closed");
+        expect(afterStudy.closedBy).toBe("quota");
+        expect(await h.models.Response.countDocuments({ study: study._id, status: "completed" })).toBe(15);
+
+        var payouts = await h.models.LedgerEntry.find({ study: study._id, kind: "payout" });
+        var charges = await h.models.LedgerEntry.find({ study: study._id, kind: "charge" });
+        expect(payouts).toHaveLength(15);
+        expect(charges).toHaveLength(15);
+
+        var chargeSum = charges.reduce(function (sum, e) { return sum + e.amountCents; }, 0);
+        var afterOwner = await h.models.Researcher.findById(owner._id);
+        expect(afterOwner.balanceCents).toBe(initialBalance + chargeSum);
+        expect(afterOwner.balanceCents).toBe(initialBalance - 15 * 1120);
+    });
+
+    test("concurrent completions across studies for same participant and researcher keep wallet and balance exact", async function () {
+        var initialBalance = 500000;
+        var owner = await h.makeResearcher({ balanceCents: initialBalance });
+        var p = await h.makeParticipant();
+        var studies = [];
+        for (var i = 0; i < 5; i++) {
+            var s = await h.makeLiveStudy(owner, { quota: 5, incentiveCents: 500 });
+            await h.invite(s, p);
+            studies.push(s);
+        }
+
+        await Promise.all(studies.map(function (s, idx) {
+            return h.complete(app, s, p, "cross-" + idx);
+        }));
+
+        var afterP = await h.models.Participant.findById(p._id);
+        var afterR = await h.models.Researcher.findById(owner._id);
+        expect(afterP.walletCents).toBe(2500);
+        expect(afterR.balanceCents).toBe(initialBalance - 5 * 560);
+    });
 });

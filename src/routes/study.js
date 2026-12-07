@@ -249,10 +249,13 @@ module.exports = function (app) {
             var needed = study.quota * pricing.chargeFor(study.incentiveCents);
             var researcher = await Researcher.findById(req.researcher._id);
             if (researcher.balanceCents < needed) throw fail("insufficientbalance");
-            study.status = "live";
-            study.launchedAt = new Date();
-            await study.save();
-            return studyJson(study);
+            var updated = await Study.findOneAndUpdate(
+                { _id: study._id, owner: req.researcher._id, status: "draft" },
+                { $set: { status: "live", launchedAt: new Date() } },
+                { new: true }
+            );
+            if (!updated) throw fail("notdraft");
+            return studyJson(updated);
         })
     );
 
@@ -262,9 +265,13 @@ module.exports = function (app) {
         handler(async function (req) {
             var study = await loadOwnStudy(req);
             if (study.status !== "live") throw fail("notlive");
-            study.status = "paused";
-            await study.save();
-            return studyJson(study);
+            var updated = await Study.findOneAndUpdate(
+                { _id: study._id, owner: req.researcher._id, status: "live" },
+                { $set: { status: "paused" } },
+                { new: true }
+            );
+            if (!updated) throw fail("notlive");
+            return studyJson(updated);
         })
     );
 
@@ -274,9 +281,13 @@ module.exports = function (app) {
         handler(async function (req) {
             var study = await loadOwnStudy(req);
             if (study.status !== "paused") throw fail("notpaused");
-            study.status = "live";
-            await study.save();
-            return studyJson(study);
+            var updated = await Study.findOneAndUpdate(
+                { _id: study._id, owner: req.researcher._id, status: "paused" },
+                { $set: { status: "live" } },
+                { new: true }
+            );
+            if (!updated) throw fail("notpaused");
+            return studyJson(updated);
         })
     );
 
@@ -286,11 +297,13 @@ module.exports = function (app) {
         handler(async function (req) {
             var study = await loadOwnStudy(req);
             if (study.status !== "live" && study.status !== "paused") throw fail("notopen");
-            study.status = "closed";
-            study.closedBy = "researcher";
-            study.closedAt = new Date();
-            await study.save();
-            return studyJson(study);
+            var updated = await Study.findOneAndUpdate(
+                { _id: study._id, owner: req.researcher._id, status: { $in: ["live", "paused"] } },
+                { $set: { status: "closed", closedBy: "researcher", closedAt: new Date() } },
+                { new: true }
+            );
+            if (!updated) throw fail("notopen");
+            return studyJson(updated);
         })
     );
 
@@ -398,9 +411,7 @@ module.exports = function (app) {
         "/api/studies/:id/responses",
         auth.researcher,
         handler(async function (req) {
-            if (!isId(req.params.id)) throw fail("notfound", 404);
-            var study = await Study.findById(req.params.id);
-            if (!study) throw fail("notfound", 404);
+            var study = await loadOwnStudy(req);
 
             var filter = { study: study._id };
             if (req.query.status !== undefined) {
@@ -446,9 +457,7 @@ module.exports = function (app) {
         "/api/studies/:id/export.csv",
         auth.researcher,
         handler(async function (req, res) {
-            if (!isId(req.params.id)) throw fail("notfound", 404);
-            var study = await Study.findById(req.params.id);
-            if (!study) throw fail("notfound", 404);
+            var study = await loadOwnStudy(req);
 
             var responses = await Response.find({ study: study._id }).sort({ createdAt: 1 }).populate("participant");
             var lines = ["name,email,country,status,invited_at,completed_at,payout"];
@@ -488,12 +497,14 @@ module.exports = function (app) {
         handler(async function (req) {
             var b = req.body || {};
             if (!isId(b.studyId) || !isId(b.participantId)) throw fail("invalidinput");
-            var response = await Response.findOne({ study: b.studyId, participant: b.participantId });
-            if (!response) return { accepted: false, reason: "notinvited" };
-            if (response.status === "invited") {
-                response.status = "started";
-                response.startedAt = new Date();
-                await response.save();
+            var response = await Response.findOneAndUpdate(
+                { study: b.studyId, participant: b.participantId, status: "invited" },
+                { $set: { status: "started", startedAt: new Date() } },
+                { new: true }
+            );
+            if (!response) {
+                response = await Response.findOne({ study: b.studyId, participant: b.participantId });
+                if (!response) return { accepted: false, reason: "notinvited" };
             }
             return { accepted: true, responseId: String(response._id) };
         })
@@ -523,8 +534,17 @@ module.exports = function (app) {
             var participant = await Participant.findById(response.participant);
             var verdict = await fraud.check(participant);
             if (!verdict.ok) {
-                response.status = "screened_out";
-                await response.save();
+                var screened = await Response.findOneAndUpdate(
+                    { _id: response._id, status: { $in: ["invited", "started"] } },
+                    { $set: { status: "screened_out" } },
+                    { new: true }
+                );
+                if (!screened) {
+                    var current = await Response.findById(response._id);
+                    if (current && current.status === "completed") {
+                        return { accepted: true, duplicate: true, responseId: String(current._id) };
+                    }
+                }
                 logger.warn("screened out response " + response._id + " reason=" + verdict.reason);
                 return { accepted: false, reason: "screenedout" };
             }
