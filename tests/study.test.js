@@ -154,4 +154,24 @@ describe("studies", function () {
         expect((await h.as(app, me).get("/api/studies?page=0")).body.error).toBe("invalidpage");
         expect((await h.as(app, me).get("/api/studies?limit=500")).body.error).toBe("invalidlimit");
     });
+
+    test("responses returns status counts and supports pagination", async function () {
+        var me = await h.makeResearcher();
+        var live = await h.makeLiveStudy(me, { quota: 5 });
+        var p1 = await h.makeParticipant({ name: "One" });
+        var p2 = await h.makeParticipant({ name: "Two" });
+        var p3 = await h.makeParticipant({ name: "Three" });
+        await h.invite(live, p1, "invited");
+        await h.invite(live, p2, "started");
+        await h.invite(live, p3);
+        await h.complete(app, live, p3);
+
+        var page1 = (await h.as(app, me).get("/api/studies/" + live._id + "/responses?page=1&limit=2")).body.data;
+        expect(page1.counts).toEqual({ total: 3, invited: 1, started: 1, completed: 1, rejected: 0, screened_out: 0 });
+        expect(page1.pagination).toEqual({ page: 1, limit: 2, total: 3, totalPages: 2 });
+        expect(page1.responses).toHaveLength(2);
+
+        var page2 = (await h.as(app, me).get("/api/studies/" + live._id + "/responses?page=2&limit=2")).body.data;
+        expect(page2.responses).toHaveLength(1);
+    });
 });

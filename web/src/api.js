@@ -22,5 +22,13 @@ export const api = {
         if (q && q.trim()) qs.set("q", q.trim());
         return call("GET", "/api/studies?" + qs.toString(), undefined, signal);
     },
-    responses: (studyId, signal) => call("GET", "/api/studies/" + studyId + "/responses", undefined, signal)
+    responses: (studyId, { status, page = 1, limit = 500, signal } = {}) => {
+        const qs = new URLSearchParams();
+        if (status && status !== "all") qs.set("status", status);
+        qs.set("page", String(page));
+        qs.set("limit", String(limit));
+        return call("GET", "/api/studies/" + studyId + "/responses?" + qs.toString(), undefined, signal);
+    },
+    rejectResponse: (studyId, responseId, reason) =>
+        call("POST", "/api/studies/" + studyId + "/responses/" + responseId + "/reject", { reason })
 };

@@ -1,19 +1,52 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import StudyList from "./StudyList.jsx";
 import ResponseTable from "./ResponseTable.jsx";
 
 const PAGE_SIZE = 25;
+const VALID_FILTERS = ["all", "completed", "started", "invited", "rejected", "screened_out"];
+
+function readUrlState() {
+    const qs = new URLSearchParams(window.location.search);
+    const study = qs.get("study") || null;
+    const rawStatus = qs.get("status") || "all";
+    const status = VALID_FILTERS.indexOf(rawStatus) !== -1 ? rawStatus : "all";
+    return { study, status };
+}
+
+function writeUrlState(studyId, status) {
+    const qs = new URLSearchParams();
+    if (studyId) qs.set("study", studyId);
+    if (studyId && status && status !== "all") qs.set("status", status);
+    const next = qs.toString() ? "?" + qs.toString() : window.location.pathname;
+    window.history.pushState(null, "", next);
+}
 
 export default function App() {
+    const initial = readUrlState();
     const [me, setMe] = useState(null);
     const [listData, setListData] = useState(null);
     const [loadingList, setLoadingList] = useState(true);
     const [searchInput, setSearchInput] = useState("");
     const [debouncedQuery, setDebouncedQuery] = useState("");
     const [page, setPage] = useState(1);
-    const [selectedStudy, setSelectedStudy] = useState(null);
+    const [selectedId, setSelectedId] = useState(initial.study);
+    const [selectedStudyHint, setSelectedStudyHint] = useState(null);
+    const [statusFilter, setStatusFilter] = useState(initial.status);
     const [error, setError] = useState("");
+
+    const listControllerRef = useRef(null);
+    const listEpochRef = useRef(0);
+
+    useEffect(() => {
+        function onPopState() {
+            const next = readUrlState();
+            setSelectedId(next.study);
+            setStatusFilter(next.status);
+        }
+        window.addEventListener("popstate", onPopState);
+        return () => window.removeEventListener("popstate", onPopState);
+    }, []);
 
     useEffect(() => {
         const t = setTimeout(() => {
@@ -22,42 +55,41 @@ export default function App() {
         return () => clearTimeout(t);
     }, [searchInput]);
 
-    useEffect(() => {
-        const ac = new AbortController();
-        api.me(ac.signal).then(setMe).catch((e) => {
-            if (e.name !== "AbortError") setError(e.message);
-        });
-        return () => ac.abort();
+    const loadMe = useCallback(() => {
+        return api.me().then(setMe).catch((e) => setError(e.message));
     }, []);
 
     useEffect(() => {
-        let cancelled = false;
-        let activeController = null;
+        loadMe();
+    }, [loadMe]);
 
-        function fetchStudies(showLoading) {
-            if (activeController) activeController.abort();
+    const fetchStudies = useCallback(
+        (showLoading) => {
+            if (listControllerRef.current) listControllerRef.current.abort();
             const ac = new AbortController();
-            activeController = ac;
+            listControllerRef.current = ac;
+            const requestEpoch = listEpochRef.current;
+
             if (showLoading) setLoadingList(true);
-            api.studies({ q: debouncedQuery, page, limit: PAGE_SIZE, signal: ac.signal })
+            return api
+                .studies({ q: debouncedQuery, page, limit: PAGE_SIZE, signal: ac.signal })
                 .then((data) => {
-                    if (cancelled) return;
+                    if (ac.signal.aborted || requestEpoch !== listEpochRef.current) return;
                     setListData(data);
                     setLoadingList(false);
                     setError("");
-                    setSelectedStudy((prev) => {
-                        if (!prev) return null;
-                        const match = data.studies.find((s) => s._id === prev._id);
-                        return match || prev;
-                    });
                 })
                 .catch((e) => {
-                    if (cancelled || e.name === "AbortError") return;
+                    if (e.name === "AbortError" || requestEpoch !== listEpochRef.current) return;
                     setLoadingList(false);
-                    setError(e.message);
+                    setError(e.message || "loaderror");
                 });
-        }
+        },
+        [debouncedQuery, page]
+    );
 
+    useEffect(() => {
+        listEpochRef.current += 1;
         fetchStudies(true);
         const timer = setInterval(() => {
             if (!document.hidden) fetchStudies(false);
@@ -67,17 +99,41 @@ export default function App() {
         }
         document.addEventListener("visibilitychange", onVisibilityChange);
         return () => {
-            cancelled = true;
-            if (activeController) activeController.abort();
+            listEpochRef.current += 1;
+            if (listControllerRef.current) listControllerRef.current.abort();
             clearInterval(timer);
             document.removeEventListener("visibilitychange", onVisibilityChange);
         };
-    }, [debouncedQuery, page]);
+    }, [fetchStudies]);
+
+    const handleAfterMutation = useCallback(() => {
+        listEpochRef.current += 1;
+        loadMe();
+        fetchStudies(false);
+    }, [loadMe, fetchStudies]);
 
     function handleSearchChange(val) {
         setSearchInput(val);
         setPage(1);
     }
+
+    function handleSelectStudy(study) {
+        if (study._id === selectedId) return;
+        setSelectedStudyHint(study);
+        setSelectedId(study._id);
+        setStatusFilter("all");
+        writeUrlState(study._id, "all");
+    }
+
+    function handleStatusChange(nextStatus) {
+        if (nextStatus === statusFilter) return;
+        setStatusFilter(nextStatus);
+        writeUrlState(selectedId, nextStatus);
+    }
+
+    const activeStudyHint =
+        (listData && listData.studies.find((s) => s._id === selectedId)) ||
+        (selectedStudyHint && selectedStudyHint._id === selectedId ? selectedStudyHint : null);
 
     return (
         <div className="app">
@@ -89,7 +145,14 @@ export default function App() {
                     </span>
                 )}
             </header>
-            {error && <p className="error">Something went wrong: {error}</p>}
+            {error && (
+                <div className="alert" role="alert">
+                    Something went wrong: {error}{" "}
+                    <button type="button" className="plain" onClick={() => { loadMe(); fetchStudies(true); }}>
+                        Try again
+                    </button>
+                </div>
+            )}
             <main>
                 <StudyList
                     studies={listData ? listData.studies : null}
@@ -99,13 +162,20 @@ export default function App() {
                     search={searchInput}
                     onSearchChange={handleSearchChange}
                     onPageChange={setPage}
-                    selectedId={selectedStudy ? selectedStudy._id : null}
-                    onSelect={setSelectedStudy}
+                    selectedId={selectedId}
+                    onSelect={handleSelectStudy}
                     loading={loadingList}
                 />
                 <section className="detail">
-                    {selectedStudy ? (
-                        <ResponseTable key={selectedStudy._id} study={selectedStudy} />
+                    {selectedId ? (
+                        <ResponseTable
+                            key={selectedId}
+                            studyId={selectedId}
+                            initialStudy={activeStudyHint}
+                            statusFilter={statusFilter}
+                            onStatusChange={handleStatusChange}
+                            onAfterMutation={handleAfterMutation}
+                        />
                     ) : (
                         <p className="muted">Pick a study to see its responses.</p>
                     )}

@@ -521,19 +521,55 @@ module.exports = function (app) {
                 if (RESPONSE_STATUSES.indexOf(req.query.status) === -1) throw fail("invalidstatus");
                 filter.status = req.query.status;
             }
-            var responses = await Response.find(filter)
-                .sort({ updatedAt: -1 })
-                .limit(MAX_RESPONSES_PER_PAGE)
-                .populate("participant");
+
+            var page = 1;
+            var limit = MAX_RESPONSES_PER_PAGE;
+            if (req.query.page !== undefined) {
+                page = toInt(req.query.page);
+                if (isNaN(page) || page < 1) throw fail("invalidpage");
+            }
+            if (req.query.limit !== undefined) {
+                limit = toInt(req.query.limit);
+                if (isNaN(limit) || limit < 1 || limit > MAX_RESPONSES_PER_PAGE) throw fail("invalidlimit");
+            }
+
+            var results = await Promise.all([
+                Response.aggregate([
+                    { $match: { study: study._id } },
+                    { $group: { _id: "$status", count: { $sum: 1 } } }
+                ]),
+                Response.countDocuments(filter),
+                Response.find(filter)
+                    .sort({ updatedAt: -1 })
+                    .skip((page - 1) * limit)
+                    .limit(limit)
+                    .populate("participant")
+            ]);
+
+            var counts = { total: 0, invited: 0, started: 0, completed: 0, rejected: 0, screened_out: 0 };
+            results[0].forEach(function (g) {
+                if (counts[g._id] !== undefined) counts[g._id] = g.count;
+                counts.total += g.count;
+            });
+            var totalMatching = results[1];
+            var responses = results[2];
 
             return {
                 study: {
                     _id: String(study._id),
                     title: study.title,
                     status: study.status,
+                    closedBy: study.closedBy,
                     quota: study.quota,
                     completedCount: study.completedCount,
                     incentiveCents: study.incentiveCents
+                },
+                counts: counts,
+                pagination: {
+                    page: page,
+                    limit: limit,
+                    total: totalMatching,
+                    totalPages: Math.max(1, Math.ceil(totalMatching / limit))
                 },
                 responses: responses.map(function (r) {
                     var p = r.participant || {};
