@@ -498,7 +498,15 @@ module.exports = function (app) {
                     alreadyInvited++;
                     continue;
                 }
-                await Response.create({ study: study._id, participant: person._id, status: "invited", invitedAt: new Date() });
+                try {
+                    await Response.create({ study: study._id, participant: person._id, status: "invited", invitedAt: new Date() });
+                } catch (err) {
+                    if (err && err.code === 11000) {
+                        alreadyInvited++;
+                        continue;
+                    }
+                    throw err;
+                }
                 await mailer.send("invite", person, { studyId: String(study._id), title: study.title, surveyUrl: study.surveyUrl });
                 invited++;
             }

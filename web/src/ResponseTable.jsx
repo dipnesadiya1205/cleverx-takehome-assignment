@@ -39,21 +39,23 @@ function tabCount(counts, key) {
 }
 
 export default function ResponseTable({ studyId, initialStudy, statusFilter, onStatusChange, onAfterMutation }) {
+    const filterKey = studyId + ":" + statusFilter;
     const [data, setData] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
-    const [responsePage, setResponsePage] = useState(1);
+    const [pageState, setPageState] = useState({ key: filterKey, page: 1 });
     const [lastUpdatedAt, setLastUpdatedAt] = useState(null);
     const [now, setNow] = useState(() => Date.now());
     const [rejectTarget, setRejectTarget] = useState(null);
 
+    const responsePage = pageState.key === filterKey ? pageState.page : 1;
     const activeControllerRef = useRef(null);
     const epochRef = useRef(0);
     const lastTriggerRef = useRef(null);
 
-    useEffect(() => {
-        setResponsePage(1);
-    }, [studyId, statusFilter]);
+    function setResponsePage(nextPage) {
+        setPageState({ key: filterKey, page: nextPage });
+    }
 
     const load = useCallback(
         (showLoading) => {

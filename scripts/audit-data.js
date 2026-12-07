@@ -20,11 +20,15 @@ async function main() {
     }
     await db.connect(uri);
 
-    var [studies, completedCounts, dupLedger, researcherMismatches, participantMismatches] = await Promise.all([
+    var [studies, completedCounts, dupResponses, dupLedger, researcherMismatches, participantMismatches] = await Promise.all([
         models.Study.find({}).select("title owner status closedBy quota completedCount").lean(),
         models.Response.aggregate([
             { $match: { status: "completed" } },
             { $group: { _id: "$study", count: { $sum: 1 } } }
+        ]),
+        models.Response.aggregate([
+            { $group: { _id: { study: "$study", participant: "$participant" }, count: { $sum: 1 }, ids: { $push: "$_id" }, statuses: { $push: "$status" } } },
+            { $match: { count: { $gt: 1 } } }
         ]),
         models.LedgerEntry.aggregate([
             { $match: { response: { $ne: null }, kind: { $in: ["payout", "charge"] } } },
@@ -61,6 +65,7 @@ async function main() {
 
     console.log(JSON.stringify({
         studyAnomalies: studyAnomalies,
+        duplicateStudyParticipantResponses: dupResponses,
         duplicateResponseLedgerEntries: dupLedger,
         researcherBalanceMismatches: researcherMismatches,
         participantWalletMismatches: participantMismatches
