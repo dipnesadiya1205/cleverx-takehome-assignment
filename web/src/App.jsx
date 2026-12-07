@@ -59,11 +59,18 @@ export default function App() {
         }
 
         fetchStudies(true);
-        const timer = setInterval(() => fetchStudies(false), 30000);
+        const timer = setInterval(() => {
+            if (!document.hidden) fetchStudies(false);
+        }, 30000);
+        function onVisibilityChange() {
+            if (!document.hidden) fetchStudies(false);
+        }
+        document.addEventListener("visibilitychange", onVisibilityChange);
         return () => {
             cancelled = true;
             if (activeController) activeController.abort();
             clearInterval(timer);
+            document.removeEventListener("visibilitychange", onVisibilityChange);
         };
     }, [debouncedQuery, page]);
 
@@ -98,7 +105,7 @@ export default function App() {
                 />
                 <section className="detail">
                     {selectedStudy ? (
-                        <ResponseTable study={selectedStudy} />
+                        <ResponseTable key={selectedStudy._id} study={selectedStudy} />
                     ) : (
                         <p className="muted">Pick a study to see its responses.</p>
                     )}
